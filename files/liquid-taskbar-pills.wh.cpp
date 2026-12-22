@@ -1,6 +1,6 @@
 // ==WindhawkMod==
 // @id              liquid-taskbar-pills
-// @name            Liquid Taskbar Pills
+// @name            Slosh
 // @description     Flat app pill with springy, fluid motion for the Windows 11 taskbar
 // @version         1.8.0
 // @include         explorer.exe
@@ -11,7 +11,7 @@
 
 // ==WindhawkModReadme==
 /*
-# Liquid Taskbar Pills
+# Slosh
 
 Draws flat pills behind Start, the apps and the tray, and one blob that rests on
 the focused app (or Start), follows the cursor, and slingshots around the screen

@@ -1,4 +1,4 @@
-# Liquid Taskbar
+# Slosh
 
 A Windows 11 taskbar in black, white and one accent color, made of flat pills with springy, fluid motion.
 
@@ -32,4 +32,4 @@ If Taskbar Styler was already set up, its control styles are replaced; the old o
 
 Run `Install.bat` again to pick another accent color.
 
-For everything else, open Windhawk, then **Liquid Taskbar Pills > Settings**. The source is `files/liquid-taskbar-pills.wh.cpp`; `files/liquid-taskbar-pills.dll` is that file compiled with Windhawk's compiler.
+For everything else, open Windhawk, then **Slosh > Settings**. The source is `files/liquid-taskbar-pills.wh.cpp`; `files/liquid-taskbar-pills.dll` is that file compiled with Windhawk's compiler.
