@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" role="img" aria-label="Slosh">
+<style>
+text{font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;font-size:24px;fill:#9a9a9a}
+.v{font-size:32px;font-weight:600;fill:#fff}
+.hover{animation:slide 9s infinite cubic-bezier(.5,0,.2,1)}
+.body,.drop{animation:9s infinite cubic-bezier(.4,0,.2,1)}
+.body{transform-origin:-62px 0;animation-name:squash}
+.drop{animation-name:fling}
+.d1{animation:off 9s infinite}
+.d2{animation:on 9s infinite}
+@keyframes slide{0%,22%{x:270px;width:128px}28%{x:270px;width:530px}33%{x:704px;width:110px}37%,68%{x:686px;width:128px}74%{x:284px;width:530px}79%{x:270px;width:110px}83%,100%{x:270px;width:128px}}
+@keyframes squash{0%,10%{transform:scaleX(1)}18%{transform:scaleX(.72)}24%{transform:scaleX(1.12)}30%,56%{transform:scaleX(1)}64%{transform:scaleX(.72)}70%{transform:scaleX(1.12)}76%,100%{transform:scaleX(1)}}
+@keyframes fling{0%,10%{transform:translateX(0)}18%{transform:translateX(-48px)}24%{transform:translateX(7px)}30%,56%{transform:translateX(0)}64%{transform:translateX(-48px)}70%{transform:translateX(7px)}76%,100%{transform:translateX(0)}}
+@keyframes off{0%,31%{fill:#fff}35%,77%{fill:#6e6e6e}81%,100%{fill:#fff}}
+@keyframes on{0%,31%{fill:#6e6e6e}35%,77%{fill:#fff}81%,100%{fill:#6e6e6e}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}}
+</style>
+<clipPath id="card"><rect width="1280" height="320" rx="28"/></clipPath>
+<g clip-path="url(#card)">
+<rect width="1280" height="320"/>
+<path d="M300 320C420 250 470 120 440 0H640C670 130 590 260 480 320Z" fill="#141414"/>
+<path d="M560 320C700 270 770 130 720 0H790C860 140 780 280 660 320Z" fill="#1c1c1c"/>
+<path d="M740 320C1000 330 1180 200 1280 40V150C1200 270 1080 330 960 330Z" fill="#141414"/>
+</g>
+<g fill="#202020"><circle cx="150" cy="160" r="80"/><rect x="254" y="80" width="576" height="160" rx="80"/><rect x="854" y="80" width="356" height="160" rx="80"/></g>
+<g transform="translate(150 160) rotate(-16) scale(.84)" fill="#fff">
+<rect x="-70" y="-35" width="140" height="70" rx="35" fill="none" stroke="#fff" stroke-width="8"/>
+<path class="body" d="M-37 -25C-12 -25-8 -8 13 -8A8 8 0 0 1 13 8C-8 8-12 25-37 25A25 25 0 0 1-37-25Z"/>
+<circle class="drop" cx="42" r="11"/>
+</g>
+<rect class="hover" x="270" y="96" width="128" height="128" rx="64" fill="#3a3a3a"/>
+<g transform="translate(326 148) scale(1.45)" fill="none" stroke="#fff" stroke-width="10" stroke-linecap="round" stroke-linejoin="round">
+<path d="M28 0H10a10 10 0 0 0 0 20H20a10 10 0 0 1 0 20H2M50 -24V40M158 0H140a10 10 0 0 0 0 20H150a10 10 0 0 1 0 20H132M180 -24V40M180 16a16 16 0 0 1 32 0V40"/><circle cx="90" cy="20" r="20"/>
+</g>
+<circle class="d1" cx="750" cy="142" r="9" fill="#fff"/><circle class="d2" cx="750" cy="178" r="9" fill="#6e6e6e"/>
+<g><text x="902" y="138">cpu</text><text x="995" y="138">gpu</text><text x="1088" y="138">ram</text>
+<text class="v" x="902" y="174">13%</text><text class="v" x="995" y="174">6%</text><text class="v" x="1088" y="174">49%</text></g>
+<g fill="#555"><rect x="902" y="190" width="74" height="7" rx="3.5"/><rect x="995" y="190" width="74" height="7" rx="3.5"/><rect x="1088" y="190" width="74" height="7" rx="3.5"/></g>
+<g fill="#fff"><rect x="902" y="190" width="10" height="7" rx="3.5"/><rect x="995" y="190" width="7" height="7" rx="3.5"/><rect x="1088" y="190" width="36" height="7" rx="3.5"/></g>
+</svg>

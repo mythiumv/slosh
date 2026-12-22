@@ -1,6 +1,10 @@
-# Slosh
+<h1 align="center">
+  <img src="assets/banner.svg" width="100%" alt="Slosh">
+</h1>
 
 A Windows 11 taskbar in black, white and one accent color, made of flat pills with springy, fluid motion.
+
+![The taskbar: Start, apps, now playing, telemetry and tray pills](screenshots/taskbar.png)
 
 - **Pills** for Start, your apps, telemetry and the tray, with one blob that follows the cursor
 - **Telemetry**: CPU, GPU, RAM and more. Click the pill for graphs, click a card to pin it, click `bars` to move the bars
@@ -9,6 +13,20 @@ A Windows 11 taskbar in black, white and one accent color, made of flat pills wi
 - **Accent color**: white by default, or any color you like
 - Matching volume popup, tray popup and Start menu
 - Optional: black-and-white File Explorer icons and Firefox
+
+## Screenshots
+
+Telemetry in white and with an orange accent:
+
+<img src="screenshots/telemetry.png" width="49%" alt="Telemetry panel with white graphs"> <img src="screenshots/telemetry-orange.png" width="49%" alt="Telemetry panel with orange graphs">
+
+Volume popup and now playing:
+
+![Volume popup above the now playing pill](screenshots/volume.png)
+
+Start menu:
+
+<img src="screenshots/start.png" width="600" alt="Black-and-white Start menu">
 
 ## Install
 
