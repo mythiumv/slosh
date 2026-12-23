@@ -2,7 +2,7 @@
 // @id              liquid-taskbar-pills
 // @name            Slosh
 // @description     Flat app pill with springy, fluid motion for the Windows 11 taskbar
-// @version         1.8.0
+// @version         1.8.1
 // @include         explorer.exe
 // @include         StartMenuExperienceHost.exe
 // @architecture    x86-64
@@ -70,6 +70,7 @@ the stock backgrounds.
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.UI.Composition.h>
+#include <winrt/Windows.UI.Core.h>
 #include <winrt/Windows.UI.Input.h>
 #include <winrt/Windows.UI.Text.h>
 #include <winrt/Windows.UI.Xaml.Automation.h>
@@ -114,6 +115,7 @@ constexpr float kGooPadX = 70;
 constexpr float kGooPadY = 24;
 constexpr int kFlightMs = 290;
 constexpr float kPillGap = 26;
+constexpr float kStartCorner = 24;
 
 constexpr float kStatPad = 22;
 constexpr float kStatBarGap = 7;
@@ -2952,19 +2954,15 @@ void CALLBACK OnForegroundChanged(HWINEVENTHOOK, DWORD, HWND hWnd, LONG, LONG,
     }
 }
 
-void AttachToFrame(void* pThis) {
-    FrameworkElement element{nullptr};
-    ((IUnknown*)pThis)
-        ->QueryInterface(winrt::guid_of<FrameworkElement>(),
-                         winrt::put_abi(element));
-    if (!element) {
-        return;
-    }
+bool IsAttached(FrameworkElement const& element) {
+    return std::ranges::any_of(
+        g_pills, [&](auto const& p) { return p->frame.get() == element; });
+}
+
+void AttachToFrame(FrameworkElement const& element) {
     std::erase_if(g_pills, [](auto const& p) { return !p->frame.get(); });
-    for (auto const& p : g_pills) {
-        if (p->frame.get() == element) {
-            return;
-        }
+    if (IsAttached(element)) {
+        return;
     }
     auto pills = std::make_unique<Pills>();
     if (pills->Attach(element)) {
@@ -2979,6 +2977,37 @@ void AttachToFrame(void* pThis) {
     }
 }
 
+// XAML refuses new children during layout, which both hooks can run in, so
+// attach right after it.
+void QueueAttach(void* pThis) {
+    FrameworkElement element{nullptr};
+    ((IUnknown*)pThis)
+        ->QueryInterface(winrt::guid_of<FrameworkElement>(),
+                         winrt::put_abi(element));
+    if (!element || IsAttached(element)) {
+        return;
+    }
+    g_hookCalls++;  // Keeps the mod loaded until the queued call has run
+    try {
+        element.Dispatcher().RunAsync(
+            winrt::Windows::UI::Core::CoreDispatcherPriority::High,
+            [weak = winrt::make_weak(element)] {
+                try {
+                    auto frame = weak.get();
+                    if (frame && !g_unloading) {
+                        AttachToFrame(frame);
+                    }
+                } catch (winrt::hresult_error const& e) {
+                    Wh_Log(L"Attach error %08X", (unsigned)e.code());
+                }
+                g_hookCalls--;
+            });
+    } catch (...) {
+        g_hookCalls--;
+        throw;
+    }
+}
+
 using MeasureOverride_t = int(WINAPI*)(void*, wf::Size, wf::Size*);
 MeasureOverride_t MeasureOverride_Original;
 int WINAPI MeasureOverride_Hook(void* pThis, wf::Size size, wf::Size* result) {
@@ -2986,7 +3015,7 @@ int WINAPI MeasureOverride_Hook(void* pThis, wf::Size size, wf::Size* result) {
     int ret = MeasureOverride_Original(pThis, size, result);
     if (!g_unloading) {
         try {
-            AttachToFrame(pThis);
+            QueueAttach(pThis);
         } catch (winrt::hresult_error const& e) {
             Wh_Log(L"Attach error %08X", (unsigned)e.code());
         }
@@ -3014,7 +3043,7 @@ void WINAPI UpdateVisualStates_Hook(void* pThis) {
                            .try_as<FrameworkElement>();
             }
             if (node) {
-                AttachToFrame(winrt::get_abi(node));
+                QueueAttach(winrt::get_abi(node));
             }
         } catch (winrt::hresult_error const& e) {
             Wh_Log(L"Attach error %08X", (unsigned)e.code());
@@ -3162,7 +3191,7 @@ bool g_isStart;
 std::atomic<bool> g_startReady;
 
 struct {
-    winrt::weak_ref<FrameworkElement> root;
+    winrt::weak_ref<FrameworkElement> panel;  // Holds the background and content
     winrt::weak_ref<Controls::Border> back, overlay;
     Media::Brush backBrush{nullptr}, overlayBrush{nullptr};
     CornerRadius corners{};
@@ -3199,6 +3228,33 @@ HWND FindStart() {
     return nullptr;
 }
 
+// Start's window is wider than its menu, and the gray layer also grays what is
+// behind the window, so it has to match the menu's size and corners.
+void SetStartGray(FrameworkElement const& panel, Controls::Border const& back,
+                  bool gray) {
+    if (!gray) {
+        ElementCompositionPreview::SetElementChildVisual(panel, nullptr);
+        return;
+    }
+    auto menu = ElementCompositionPreview::GetElementVisual(back);
+    auto compositor = menu.Compositor();
+    auto follow = [&](wuc::CompositionObject const& object, PCWSTR property) {
+        auto animation = compositor.CreateExpressionAnimation(
+            std::wstring(L"menu.") + property);
+        animation.SetReferenceParameter(L"menu", menu);
+        object.StartAnimation(property, animation);
+    };
+    auto shape = compositor.CreateRoundedRectangleGeometry();
+    shape.CornerRadius({kStartCorner, kStartCorner});
+    follow(shape, L"Size");
+    auto layer = CreateGrayLayer(compositor);
+    layer.RelativeSizeAdjustment({0, 0});
+    layer.Clip(compositor.CreateGeometricClip(shape));
+    follow(layer, L"Size");
+    follow(layer, L"Offset");
+    ElementCompositionPreview::SetElementChildVisual(panel, layer);
+}
+
 // Runs on Start's UI thread.
 void ApplyStart() {
     try {
@@ -3214,7 +3270,12 @@ void ApplyStart() {
             if (!back) {
                 return;  // Not built yet
             }
-            s.root = root;
+            auto panel = Media::VisualTreeHelper::GetParent(back)
+                             .try_as<FrameworkElement>();
+            if (!panel) {
+                return;
+            }
+            s.panel = panel;
             s.back = back;
             s.backBrush = back.Background();
             s.corners = back.CornerRadius();
@@ -3225,14 +3286,17 @@ void ApplyStart() {
             }
         }
         bool on = g_settings.grayscale && !g_unloading;
-        if (on != s.gray) {
-            SetGray(s.root.get(), on);
+        auto back = s.back.get();
+        auto panel = s.panel.get();
+        if (panel && on != s.gray) {
+            SetStartGray(panel, back, on);
             s.gray = on;
         }
-        auto back = s.back.get();
         back.Background(on ? Media::SolidColorBrush(g_settings.pill)
                            : s.backBrush);
-        back.CornerRadius(on ? CornerRadius{24, 24, 24, 24} : s.corners);
+        back.CornerRadius(on ? CornerRadius{kStartCorner, kStartCorner,
+                                            kStartCorner, kStartCorner}
+                             : s.corners);
         back.BorderThickness(on ? Thickness{} : s.border);
         if (auto overlay = s.overlay.get()) {
             overlay.Background(on ? nullptr : s.overlayBrush);
