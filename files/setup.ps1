@@ -18,6 +18,9 @@ $official = @(
     @{ id = 'taskbar-icon-size'; version = '1.3.11'
        dll = '08465fdba44f98d4ddaaa6fc02ccbb61a4d6ac29540df051cfbb86b4081dd51a'
        source = '0ef2201c39ec4e396503509b218768abf25d98f09cafa013d32e865a934bdb1f' }
+    @{ id = 'windows-11-notification-center-styler'; version = '1.8'
+       dll = '8928276296f1ab2cf55c8afffccfc9c663519f21814ea80f32c4f0e6cde4239b'
+       source = 'bde7d763e1d2e2f0be98c6ca6d85d65796975d6005405c5bdb388f565075d1ac' }
     @{ id = 'icon-resource-redirect'; version = '1.3'
        dll = '16c7aaa14837f0248cd86cb31b7313a7f7618737e7db3f464fe77dc450ba58e9'
        source = 'a4311649382bc49d7435b673c10acb1c44c685e37e2048bd7c68c0f844c05bd5' }
@@ -96,7 +99,7 @@ function Register-Mod($id, $version, $dll, $source, $include, $settings) {
     Remove-OldDll $id $name
 }
 
-function Install-Official($id, $settings) {
+function Install-Official($id, $settings, $include = 'explorer.exe') {
     Save-Original $id
     if (Test-Path "$mods\$id") {
         Set-Value "$mods\$id" Disabled 0
@@ -107,7 +110,7 @@ function Install-Official($id, $settings) {
     $temp = New-Item -ItemType Directory -Force "$env:TEMP\LiquidTaskbar"
     Get-Checked "${url}_64.dll" $mod.dll "$temp\$id.dll"
     Get-Checked "$url.wh.cpp" $mod.source "$temp\$id.wh.cpp"
-    Register-Mod $id $mod.version "$temp\$id.dll" "$temp\$id.wh.cpp" 'explorer.exe' $settings
+    Register-Mod $id $mod.version "$temp\$id.dll" "$temp\$id.wh.cpp" $include $settings
 }
 
 function Install-Windhawk {
@@ -172,6 +175,7 @@ try {
     Write-Host 'Installing the taskbar...'
     Install-Official 'windows-11-taskbar-styler' @{ theme = '' }
     Install-Official 'taskbar-icon-size' @{ TaskbarHeight = 52; IconSize = 28; TaskbarButtonWidth = 44; IconSizeSmall = 16; TaskbarButtonWidthSmall = 32 }
+    Install-Official 'windows-11-notification-center-styler' @{ theme = '' } 'ShellExperienceHost.exe|ShellHost.exe'
     & "$PSScriptRoot\styles.ps1" -Accent $Accent
     Save-Original $pills
     $version = (Select-String "$PSScriptRoot\liquid-taskbar-pills.wh.cpp" -Pattern '@version\s+(\S+)').Matches[0].Groups[1].Value
