@@ -2,7 +2,7 @@
 // @id              liquid-taskbar-pills
 // @name            Slosh
 // @description     Flat app pill with springy, fluid motion for the Windows 11 taskbar
-// @version         1.9.0
+// @version         1.9.1
 // @include         explorer.exe
 // @include         StartMenuExperienceHost.exe
 // @architecture    x86-64
@@ -376,13 +376,48 @@ wuc::SpriteVisual CreateGrayLayer(wuc::Compositor const& compositor) {
     return layer;
 }
 
-void SetGray(FrameworkElement const& element, bool gray) {
-    ElementCompositionPreview::SetElementChildVisual(
-        element,
-        gray ? CreateGrayLayer(
-                   ElementCompositionPreview::GetElementVisual(element)
-                       .Compositor())
-             : nullptr);
+Controls::Border FindBorder(DependencyObject const& node,
+                            std::wstring_view name) {
+    int count = Media::VisualTreeHelper::GetChildrenCount(node);
+    for (int i = 0; i < count; i++) {
+        auto child = Media::VisualTreeHelper::GetChild(node, i);
+        auto border = child.try_as<Controls::Border>();
+        if (border && border.Name() == name) {
+            return border;
+        }
+        if (auto found = FindBorder(child, name)) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
+// Start's and the tray popup's windows are wider than what they show, and the
+// gray layer also grays what is behind the window, so it has to match the size
+// and corners of the visible background.
+void SetGray(FrameworkElement const& panel, Controls::Border const& back,
+             float corner, bool gray) {
+    if (!gray) {
+        ElementCompositionPreview::SetElementChildVisual(panel, nullptr);
+        return;
+    }
+    auto menu = ElementCompositionPreview::GetElementVisual(back);
+    auto compositor = menu.Compositor();
+    auto follow = [&](wuc::CompositionObject const& object, PCWSTR property) {
+        auto animation = compositor.CreateExpressionAnimation(
+            std::wstring(L"menu.") + property);
+        animation.SetReferenceParameter(L"menu", menu);
+        object.StartAnimation(property, animation);
+    };
+    auto shape = compositor.CreateRoundedRectangleGeometry();
+    shape.CornerRadius({corner, corner});
+    follow(shape, L"Size");
+    auto layer = CreateGrayLayer(compositor);
+    layer.RelativeSizeAdjustment({0, 0});
+    layer.Clip(compositor.CreateGeometricClip(shape));
+    follow(layer, L"Size");
+    follow(layer, L"Offset");
+    ElementCompositionPreview::SetElementChildVisual(panel, layer);
 }
 
 // Read on a worker thread, because the GPU driver can take a while to answer.
@@ -3635,7 +3670,11 @@ void ApplyOverflow() {
     auto overflow = g_overflow.get();
     bool gray = g_settings.grayscale && !g_unloading;
     if (overflow && gray != g_overflowGray) {
-        SetGray(overflow, gray);
+        auto back = FindBorder(overflow, L"OverflowFlyoutBackgroundBorder");
+        if (gray && !back) {
+            return;  // Tried again the next time the popup opens
+        }
+        SetGray(overflow, back, 24, gray);  // Same corners as in styles.ps1
         g_overflowGray = gray;
     }
 }
@@ -3769,22 +3808,6 @@ struct {
     bool gray = false;
 } g_startMenu;
 
-Controls::Border FindBorder(DependencyObject const& node,
-                            std::wstring_view name) {
-    int count = Media::VisualTreeHelper::GetChildrenCount(node);
-    for (int i = 0; i < count; i++) {
-        auto child = Media::VisualTreeHelper::GetChild(node, i);
-        auto border = child.try_as<Controls::Border>();
-        if (border && border.Name() == name) {
-            return border;
-        }
-        if (auto found = FindBorder(child, name)) {
-            return found;
-        }
-    }
-    return nullptr;
-}
-
 HWND FindStart() {
     HWND hWnd = nullptr;
     while ((hWnd = FindWindowEx(nullptr, hWnd, L"Windows.UI.Core.CoreWindow",
@@ -3796,33 +3819,6 @@ HWND FindStart() {
         }
     }
     return nullptr;
-}
-
-// Start's window is wider than its menu, and the gray layer also grays what is
-// behind the window, so it has to match the menu's size and corners.
-void SetStartGray(FrameworkElement const& panel, Controls::Border const& back,
-                  bool gray) {
-    if (!gray) {
-        ElementCompositionPreview::SetElementChildVisual(panel, nullptr);
-        return;
-    }
-    auto menu = ElementCompositionPreview::GetElementVisual(back);
-    auto compositor = menu.Compositor();
-    auto follow = [&](wuc::CompositionObject const& object, PCWSTR property) {
-        auto animation = compositor.CreateExpressionAnimation(
-            std::wstring(L"menu.") + property);
-        animation.SetReferenceParameter(L"menu", menu);
-        object.StartAnimation(property, animation);
-    };
-    auto shape = compositor.CreateRoundedRectangleGeometry();
-    shape.CornerRadius({kStartCorner, kStartCorner});
-    follow(shape, L"Size");
-    auto layer = CreateGrayLayer(compositor);
-    layer.RelativeSizeAdjustment({0, 0});
-    layer.Clip(compositor.CreateGeometricClip(shape));
-    follow(layer, L"Size");
-    follow(layer, L"Offset");
-    ElementCompositionPreview::SetElementChildVisual(panel, layer);
 }
 
 // Runs on Start's UI thread.
@@ -3859,7 +3855,7 @@ void ApplyStart() {
         auto back = s.back.get();
         auto panel = s.panel.get();
         if (panel && on != s.gray) {
-            SetStartGray(panel, back, on);
+            SetGray(panel, back, kStartCorner, on);
             s.gray = on;
         }
         back.Background(on ? Media::SolidColorBrush(g_settings.pill)
