@@ -8,8 +8,9 @@ A Windows 11 taskbar in black, white and one accent color, made of flat pills wi
 
 - **Pills** for Start, your apps, telemetry and the tray, with one blob that follows the cursor
 - **Telemetry**: CPU, GPU, RAM and more. Click the pill for graphs, click a card to pin it, click `bars` to move the bars
-- **Now playing**: album art, title and controls
-- **Virtual desktop dots**: click one to switch
+- **Now playing**: album art, title, progress and controls. Click the song to open its app
+- **Virtual desktop dots**: click one or scroll to switch
+- **Volume**: scroll over the song or the telemetry pill
 - **Accent color**: white by default, or any color you like
 - Matching volume popup, tray popup and Start menu
 - Optional: black-and-white File Explorer icons and Firefox
@@ -33,7 +34,7 @@ Start menu:
 1. **Code > Download ZIP**, then extract the whole ZIP.
 2. Double-click `Install.bat` and accept the admin prompt. If SmartScreen appears, choose **More info > Run anyway**.
 
-Needs Windows 11 22H2 or newer on an Intel or AMD PC. GPU numbers need an NVIDIA card.
+Needs Windows 11 22H2 or newer on an Intel or AMD PC. GPU clock, temperature, power and fan need an NVIDIA card; load and memory work on any. Disk temperature shows if the drive reports one. CPU temperature needs [HWiNFO](https://www.hwinfo.com) running: in its sensor settings, open **HWiNFO Gadget**, turn on reporting and pick the CPU temperature.
 
 `Uninstall.bat` puts everything back, including any Windhawk mod settings you already had.
 
@@ -48,6 +49,6 @@ If Taskbar Styler was already set up, its control styles are replaced; the old o
 
 ## Change it
 
-Run `Install.bat` again to pick another accent color.
+Run `Install.bat` again to update or to pick another accent color.
 
 For everything else, open Windhawk, then **Slosh > Settings**. The source is `files/liquid-taskbar-pills.wh.cpp`; `files/liquid-taskbar-pills.dll` is that file compiled with Windhawk's compiler.

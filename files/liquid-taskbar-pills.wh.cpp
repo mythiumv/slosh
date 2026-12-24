@@ -2,11 +2,11 @@
 // @id              liquid-taskbar-pills
 // @name            Slosh
 // @description     Flat app pill with springy, fluid motion for the Windows 11 taskbar
-// @version         1.8.1
+// @version         1.9.0
 // @include         explorer.exe
 // @include         StartMenuExperienceHost.exe
 // @architecture    x86-64
-// @compilerOptions -lole32 -loleaut32 -lruntimeobject -lshlwapi -lpdh
+// @compilerOptions -lole32 -loleaut32 -lruntimeobject -lshlwapi -lpdh -ldxgi
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -43,7 +43,7 @@ the stock backgrounds.
   $description: Removes the color from the taskbar, its hidden icons popup and Start
 - stats: true
   $name: System stats
-  $description: Shows CPU, GPU (NVIDIA only), RAM and VRAM next to the tray. Click them for more, then click a card to pin it or "bars" to move the bars.
+  $description: Shows CPU, GPU, RAM and VRAM next to the tray. Click them for more, then click a card to pin it or "bars" to move the bars. Scroll over them to change the volume.
 - panelCards: "cpu;gpu;ram;vram;net;disk;top cpu;top ram"
   $name: Telemetry cards
   $description: Which cards the telemetry panel shows, in this order
@@ -52,14 +52,20 @@ the stock backgrounds.
   $description: Milliseconds between updates, 500 to 5000
 - nowPlaying: true
   $name: Now playing
-  $description: Shows the current song with controls in the middle of the taskbar, when there is room
+  $description: Shows the current song with controls in the middle of the taskbar, when there is room. Click the song to open its app, scroll to change the volume.
 */
 // ==/WindhawkModSettings==
 
+#include <appmodel.h>
+#include <dxgi.h>
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <psapi.h>
+#include <shellapi.h>
+#include <shlobj.h>
 #include <shlwapi.h>
+#include <tlhelp32.h>
+#include <winioctl.h>
 #include <windhawk_utils.h>
 
 #undef GetCurrentTime
@@ -133,24 +139,27 @@ constexpr float kDotCenter = 17;  // From the right end of the app pill
 constexpr float kArtSize = 32;
 constexpr float kMediaText = 50;  // Where the title starts
 constexpr float kMediaTextWidth = 140;
+constexpr float kProgressTop = 43;
+constexpr float kProgressHeight = 2;
 constexpr float kMediaButtons = 196;  // Where the buttons start
 constexpr float kMediaButtonWidth = 32;
 constexpr float kMediaWidth = kMediaButtons + 3 * kMediaButtonWidth + 12;
 
 struct CardSpec {
     PCWSTR label;
-    std::array<PCWSTR, 4> rows;
+    std::array<PCWSTR, 5> rows;
     int rowCount;
     float pinWidth;  // Text width in the pill; 0 can't be pinned
     PCWSTR level;    // Pill bar, 0 to 1
 };
 constexpr CardSpec kCards[] = {
-    {L"cpu", {L"clock", L"fastest core", L"processes", L"uptime"}, 4, 52, L"S0"},
+    {L"cpu", {L"clock", L"fastest core", L"processes", L"uptime",
+             L"temperature"}, 5, 74, L"S0"},
     {L"gpu", {L"clock", L"temperature", L"power", L"fan"}, 4, 74, L"S1"},
     {L"ram", {L"used", L"committed"}, 2, 62, L"S2"},
     {L"vram", {L"used", L"clock"}, 2, 58, L"S3"},
     {L"net", {L"upload", L"received", L"peak down", L"peak up"}, 4, 78, L"S4"},
-    {L"disk", {L"used", L"active", L"read", L"write"}, 4, 68, L"S5"},
+    {L"disk", {L"used", L"active", L"read", L"write", L"temperature"}, 5, 68, L"S5"},
     {L"top cpu", {L"", L"", L"", L""}, 4, 0, L""},
     {L"top ram", {L"", L"", L"", L""}, 4, 0, L""}};
 enum { kCpu, kGpu, kRam, kVram, kNet, kDisk, kTopCpu, kTopRam };
@@ -378,16 +387,17 @@ void SetGray(FrameworkElement const& element, bool gray) {
 
 // Read on a worker thread, because the GPU driver can take a while to answer.
 struct Stats {
-    std::atomic<float> cpu, cpuGhz;
-    std::atomic<float> gpu{-1}, gpuGhz, gpuTemp;  // -1: no NVIDIA GPU
+    std::atomic<float> cpu, cpuGhz, cpuTemp{-1};
+    std::atomic<float> gpu{-1}, gpuGhz{-1}, gpuTemp{-1};  // -1: unknown
     std::atomic<float> ram, ramTotal, vram, vramTotal;
-    std::atomic<float> gpuWatts, gpuFan, vramGhz, commit, commitTotal;
+    std::atomic<float> gpuWatts{-1}, gpuFan{-1}, vramGhz{-1}, commit, commitTotal;
     std::atomic<float> processes, fastestGhz, diskActive, received;
     std::atomic<bool> wantTop;  // Listing processes only pays off while shown
     std::atomic<float> netDown, netUp, diskRead, diskWrite;  // Bytes per second
-    std::atomic<float> disk, diskTotal;
+    std::atomic<float> disk, diskTotal, diskTemp{-1};
 } g_stats;
 HANDLE g_statsThread, g_statsStop;
+std::atomic<bool> g_attached;
 
 struct TopApp {
     std::wstring name;
@@ -519,15 +529,14 @@ class Nvml {
         }
     }
 
-    void Read() {
+    bool Read() {
         unsigned usage[2], temperature, clock;
         unsigned long long memory[3];  // total, free, used
         if (!m_device || m_usage(m_device, usage) != 0 ||
             m_memory(m_device, memory) != 0 ||
             m_temperature(m_device, 0, &temperature) != 0 ||
             m_clock(m_device, 0, &clock) != 0) {
-            g_stats.gpu = -1;
-            return;
+            return false;
         }
         g_stats.gpu = (float)usage[0];
         g_stats.gpuTemp = (float)temperature;
@@ -544,6 +553,7 @@ class Nvml {
         if (m_clock(m_device, 2, &extra) == 0) {
             g_stats.vramGhz = extra / 1000.0f;
         }
+        return true;
     }
 
    private:
@@ -559,8 +569,264 @@ class Nvml {
     int (*m_fan)(void*, unsigned*) = nullptr;
 };
 
+// What Windows itself knows about a GPU of any brand: load and memory.
+class GpuCounters {
+   public:
+    GpuCounters() {
+        winrt::com_ptr<IDXGIFactory1> factory;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.put())))) {
+            return;
+        }
+        winrt::com_ptr<IDXGIAdapter1> adapter;
+        for (UINT i = 0; factory->EnumAdapters1(i, adapter.put()) == S_OK;
+             i++) {
+            DXGI_ADAPTER_DESC1 info;
+            if (SUCCEEDED(adapter->GetDesc1(&info)) &&
+                !(info.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+                (m_luid.empty() || info.DedicatedVideoMemory > m_dedicated)) {
+                m_dedicated = info.DedicatedVideoMemory;
+                m_total = info.DedicatedVideoMemory;
+                // Built-in graphics have next to no memory of their own
+                m_shares = m_total < 1073741824;
+                if (m_shares) {
+                    m_total = info.SharedSystemMemory;
+                }
+                wchar_t luid[40];
+                swprintf_s(luid, L"luid_0x%08X_0x%08X",
+                           (unsigned)info.AdapterLuid.HighPart,
+                           (unsigned)info.AdapterLuid.LowPart);
+                m_luid = luid;
+            }
+            adapter = nullptr;
+        }
+        if (m_luid.empty() ||
+            PdhOpenQuery(nullptr, 0, &m_query) != ERROR_SUCCESS) {
+            m_query = nullptr;
+            return;
+        }
+        PdhAddEnglishCounter(m_query,
+                             L"\\GPU Engine(*)\\Utilization Percentage", 0,
+                             &m_engines);
+        PdhAddEnglishCounter(m_query,
+                             m_shares ? L"\\GPU Adapter Memory(*)\\Shared Usage"
+                                      : L"\\GPU Adapter Memory(*)\\Dedicated Usage",
+                             0, &m_memory);
+        PdhCollectQueryData(m_query);
+    }
+
+    ~GpuCounters() {
+        if (m_query) {
+            PdhCloseQuery(m_query);
+        }
+    }
+
+    bool Read() {
+        if (!m_query || PdhCollectQueryData(m_query) != ERROR_SUCCESS) {
+            return false;
+        }
+        bool found = false;
+        double used = 0;
+        ForEach(m_memory, [&](std::wstring_view, double value) {
+            found = true;
+            used += value;
+        });
+        if (!found) {
+            return false;
+        }
+        // Every program has its own share of every engine. Like Task Manager,
+        // add those up per engine and show the busiest engine.
+        std::map<std::wstring, double, std::less<>> engines;
+        ForEach(m_engines, [&](std::wstring_view name, double value) {
+            engines[std::wstring(name.substr(name.find(L"luid_")))] += value;
+        });
+        double load = 0;
+        for (auto const& [name, value] : engines) {
+            load = std::max(load, value);
+        }
+        g_stats.gpu = (float)std::clamp(load, 0.0, 100.0);
+        g_stats.vram = (float)(used / 1073741824);
+        g_stats.vramTotal = (float)(m_total / 1073741824.0);
+        for (auto unknown : {&g_stats.gpuGhz, &g_stats.gpuTemp,
+                             &g_stats.gpuWatts, &g_stats.gpuFan,
+                             &g_stats.vramGhz}) {
+            *unknown = -1;
+        }
+        return true;
+    }
+
+   private:
+    void ForEach(PDH_HCOUNTER counter, auto use) {
+        DWORD size = 0, count = 0;
+        if (!counter ||
+            PdhGetFormattedCounterArray(counter,
+                                        PDH_FMT_DOUBLE | PDH_FMT_NOCAP100,
+                                        &size, &count, nullptr) !=
+                (PDH_STATUS)PDH_MORE_DATA) {
+            return;
+        }
+        std::vector<BYTE> buffer(size);
+        auto items = (PDH_FMT_COUNTERVALUE_ITEM*)buffer.data();
+        if (PdhGetFormattedCounterArray(counter,
+                                        PDH_FMT_DOUBLE | PDH_FMT_NOCAP100,
+                                        &size, &count, items) != ERROR_SUCCESS) {
+            return;
+        }
+        for (DWORD i = 0; i < count; i++) {
+            if (StrStrI(items[i].szName, m_luid.c_str()) &&
+                (items[i].FmtValue.CStatus == PDH_CSTATUS_VALID_DATA ||
+                 items[i].FmtValue.CStatus == PDH_CSTATUS_NEW_DATA)) {
+                use(items[i].szName, items[i].FmtValue.doubleValue);
+            }
+        }
+    }
+
+    PDH_HQUERY m_query = nullptr;
+    PDH_HCOUNTER m_engines = nullptr, m_memory = nullptr;
+    std::wstring m_luid;
+    SIZE_T m_dedicated = 0, m_total = 0;
+    bool m_shares = false;
+};
+
+// NVIDIA's driver knows the most; other GPUs get Windows' own counters. Both
+// stop answering when the driver restarts, so start over now and then.
+class Gpu {
+   public:
+    void Read() {
+        if (m_nvml->Read()) {
+            m_counters.reset();
+            return;
+        }
+        bool retry = ++m_misses % 30 == 0;
+        if (retry) {
+            m_nvml.emplace();
+        }
+        if (!m_counters) {
+            m_counters.emplace();
+        }
+        if (!m_counters->Read()) {
+            g_stats.gpu = -1;
+            if (retry) {
+                m_counters.reset();
+            }
+        }
+    }
+
+   private:
+    std::optional<Nvml> m_nvml{std::in_place};
+    std::optional<GpuCounters> m_counters;
+    int m_misses = 0;
+};
+
+// In Celsius, or -1 if the drive does not tell. Asking needs no admin rights.
+float ReadDiskTemperature() {
+    HANDLE drive = CreateFile(L"\\\\.\\C:", 0,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_EXISTING, 0, nullptr);
+    if (drive == INVALID_HANDLE_VALUE) {
+        return -1;
+    }
+    STORAGE_PROPERTY_QUERY query{};
+    query.PropertyId = StorageDeviceTemperatureProperty;
+    alignas(STORAGE_TEMPERATURE_DATA_DESCRIPTOR) BYTE buffer[512]{};
+    auto& answer = *(STORAGE_TEMPERATURE_DATA_DESCRIPTOR*)buffer;
+    DWORD size;
+    bool ok = DeviceIoControl(drive, IOCTL_STORAGE_QUERY_PROPERTY, &query,
+                              sizeof(query), buffer, sizeof(buffer), &size,
+                              nullptr);
+    CloseHandle(drive);
+    return ok && answer.InfoCount ? answer.TemperatureInfo[0].Temperature : -1;
+}
+
+bool IsRunning(PCWSTR exe) {
+    HANDLE list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32 entry{sizeof(entry)};
+    bool found = false;
+    for (BOOL more = Process32First(list, &entry); more && !found;
+         more = Process32Next(list, &entry)) {
+        found = _wcsicmp(entry.szExeFile, exe) == 0;
+    }
+    CloseHandle(list);
+    return found;
+}
+
+// Windows does not know the CPU temperature, but HWiNFO writes the readings
+// picked under "HWiNFO Gadget" to this key. In Celsius, or -1 without them.
+float ReadCpuTemperature(PCWSTR path = L"Software\\HWiNFO64\\VSB") {
+    HKEY key;
+    if (RegOpenKeyEx(HKEY_CURRENT_USER, path, 0, KEY_READ, &key) !=
+        ERROR_SUCCESS) {
+        return -1;
+    }
+    FILETIME written{}, now;
+    RegQueryInfoKey(key, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                    nullptr, nullptr, nullptr, nullptr, &written);
+    GetSystemTimeAsFileTime(&now);
+    auto ticks = [](FILETIME const& time) {
+        return ((int64_t)time.dwHighDateTime << 32) | time.dwLowDateTime;
+    };
+    float result = -1;
+    // The values can stay behind when HWiNFO closes. Writing the same value again
+    // does not count as a change, so an old key alone proves nothing.
+    bool fresh = ticks(now) - ticks(written) < 30 * 10000000LL ||
+                 IsRunning(L"HWiNFO64.EXE");
+    for (int i = 0; fresh && result < 0; i++) {
+        auto read = [&](PCWSTR name, WCHAR(&text)[128]) {
+            DWORD size = sizeof(text);
+            return RegGetValue(key, nullptr,
+                               (name + std::to_wstring(i)).c_str(),
+                               RRF_RT_REG_SZ, nullptr, text,
+                               &size) == ERROR_SUCCESS;
+        };
+        WCHAR label[128], value[128];
+        if (!read(L"Label", label) || !read(L"Value", value)) {
+            break;
+        }
+        if (StrCmpNI(label, L"CPU", 3) == 0 && wcschr(value, L'\u00B0')) {
+            result = (float)_wtof(value);
+            if (wcschr(value, L'F')) {
+                result = (result - 32) / 1.8f;
+            }
+        }
+    }
+    RegCloseKey(key);
+    return result;
+}
+
+// A taskbar that is already on screen shows the pills only once it lays itself
+// out again, so make it: first ask nicely, then add a button for a moment.
+void WakeTaskbar() {
+    auto waiting = [](DWORD ms) {
+        return WaitForSingleObject(g_statsStop, ms) == WAIT_TIMEOUT &&
+               !g_attached;
+    };
+    HWND taskbar;
+    if (!waiting(1500) ||
+        !(taskbar = FindWindow(L"Shell_TrayWnd", nullptr))) {
+        return;
+    }
+    SendMessageTimeout(taskbar, WM_SETTINGCHANGE, 0,
+                       (LPARAM)L"ImmersiveColorSet", SMTO_ABORTIFHUNG, 1000,
+                       nullptr);
+    if (!waiting(700)) {
+        return;
+    }
+    Wh_Log(L"Adding a button");
+    HWND button = CreateWindowEx(WS_EX_APPWINDOW | WS_EX_NOACTIVATE, L"Static",
+                                 L"Slosh", WS_POPUP, -32000, -32000, 1, 1,
+                                 nullptr, nullptr, nullptr, nullptr);
+    ShowWindow(button, SW_SHOWNOACTIVATE);
+    for (int i = 0; i < 20 && waiting(50); i++) {
+        MSG message;
+        while (PeekMessage(&message, nullptr, 0, 0, PM_REMOVE)) {
+            DispatchMessage(&message);
+        }
+    }
+    DestroyWindow(button);
+}
+
 DWORD WINAPI StatsThread(void*) {
-    Nvml nvml;
+    WakeTaskbar();
+    Gpu gpu;
     TopApps topApps;
     ULONGLONG lastTick = GetTickCount64();
     PDH_HQUERY query = nullptr;
@@ -651,8 +917,10 @@ DWORD WINAPI StatsThread(void*) {
             g_stats.disk =
                 (diskTotal.QuadPart - diskFree.QuadPart) / 1073741824.0f;
         }
-        nvml.Read();
+        g_stats.cpuTemp = ReadCpuTemperature();
+        gpu.Read();
         if (g_stats.wantTop) {
+            g_stats.diskTemp = ReadDiskTemperature();
             topApps.Read();
         } else {
             topApps.Forget();
@@ -675,7 +943,8 @@ struct Song {
 std::mutex g_mediaMutex;
 Song g_media;
 std::atomic<int> g_mediaVersion;
-enum { kNothing, kPrevious, kToggle, kNext };
+enum { kNothing, kPrevious, kToggle, kNext, kOpen };
+std::atomic<float> g_songAt{-1};  // How far the song is, 0 to 1; -1: unknown
 std::atomic<int> g_mediaCommand;
 HANDLE g_mediaThread, g_mediaWake;
 
@@ -689,11 +958,108 @@ auto WaitFor(auto const& operation) {
     return operation.GetResults();
 }
 
+std::wstring GetText(IPropertyStore* store, PROPERTYKEY const& key) {
+    PROPVARIANT value;
+    PropVariantInit(&value);
+    std::wstring text;
+    if (SUCCEEDED(store->GetValue(key, &value)) && value.vt == VT_LPWSTR) {
+        text = value.pwszVal;
+    }
+    PropVariantClear(&value);
+    return text;
+}
+
+// Brings the playing app to the front. Apps name themselves with an app ID or
+// with their file name, so compare whatever a window reveals.
+void OpenPlayer(std::wstring const& id, std::wstring const& title) {
+    constexpr PROPERTYKEY kTarget = {
+        {0xb9b4b3fc, 0x2b51, 0x4a42, {0xb5, 0xd8, 0x32, 0x41, 0x46, 0xaf, 0xcf, 0x25}},
+        2};
+    struct Search {
+        std::wstring const &id, &title;
+        std::wstring path;
+        HWND best = nullptr;
+    } search{id, title};
+    winrt::com_ptr<IShellItem2> item;
+    std::wstring shellPath = L"shell:AppsFolder\\" + id;
+    if (SUCCEEDED(SHCreateItemFromParsingName(shellPath.c_str(), nullptr,
+                                              IID_PPV_ARGS(item.put())))) {
+        winrt::com_ptr<IPropertyStore> store;
+        if (SUCCEEDED(item->GetPropertyStore(GPS_DEFAULT,
+                                             IID_PPV_ARGS(store.put())))) {
+            search.path = GetText(store.get(), kTarget);
+        }
+    }
+    EnumWindows(
+        [](HWND hWnd, LPARAM param) -> BOOL {
+            constexpr PROPERTYKEY kAppId = {
+                {0x9f4c2855, 0x9f79, 0x4b39, {0xa8, 0xd0, 0xe1, 0xd4, 0x2d, 0xe1, 0xd5, 0xf3}},
+                5};
+            auto& s = *(Search*)param;
+            WCHAR text[512];
+            if (!IsWindowVisible(hWnd) || GetWindow(hWnd, GW_OWNER) ||
+                !GetWindowText(hWnd, text, ARRAYSIZE(text))) {
+                return TRUE;
+            }
+            bool match = false;
+            winrt::com_ptr<IPropertyStore> store;
+            if (SUCCEEDED(SHGetPropertyStoreForWindow(
+                    hWnd, IID_PPV_ARGS(store.put())))) {
+                match = _wcsicmp(GetText(store.get(), kAppId).c_str(),
+                                 s.id.c_str()) == 0;
+            }
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hWnd, &pid);
+            HANDLE process =
+                match ? nullptr
+                      : OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                    pid);
+            if (process) {
+                WCHAR name[MAX_PATH];
+                UINT32 length = ARRAYSIZE(name);
+                match = GetApplicationUserModelId(process, &length, name) ==
+                            ERROR_SUCCESS &&
+                        _wcsicmp(name, s.id.c_str()) == 0;
+                DWORD size = ARRAYSIZE(name);
+                if (!match &&
+                    QueryFullProcessImageName(process, 0, name, &size)) {
+                    match = _wcsicmp(name, s.path.c_str()) == 0 ||
+                            _wcsicmp(PathFindFileName(name), s.id.c_str()) == 0;
+                }
+                CloseHandle(process);
+            }
+            if (!match) {
+                return TRUE;
+            }
+            if (!s.best) {
+                s.best = hWnd;
+            }
+            // Browsers can have many windows; take the one showing the song.
+            if (StrStrI(text, s.title.c_str())) {
+                s.best = hWnd;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        (LPARAM)&search);
+    if (search.best) {
+        if (IsIconic(search.best)) {
+            ShowWindowAsync(search.best, SW_RESTORE);
+        }
+        SetForegroundWindow(search.best);
+    } else if (item) {  // Hidden in the tray, for example
+        ShellExecute(nullptr, L"open", shellPath.c_str(), nullptr, nullptr,
+                     SW_SHOWNORMAL);
+    }
+}
+
 class MediaReader {
    public:
     // Nothing to show if the app keeps failing to answer
     void Failed() {
-        if (++m_failures == 3) {
+        if (++m_failures % 3 == 0) {
+            m_manager = nullptr;  // Its service may have restarted
+            g_songAt = -1;
             Publish({});
         }
     }
@@ -701,6 +1067,7 @@ class MediaReader {
     void Run() {
         int command = g_mediaCommand.exchange(kNothing);
         Song now;
+        float at = -1;
         if (g_settings.nowPlaying) {
             if (!m_manager) {
                 m_manager = WaitFor(
@@ -708,16 +1075,28 @@ class MediaReader {
                         RequestAsync());
             }
             if (auto session = m_manager.GetCurrentSession()) {
-                if (command) {
+                if (command == kOpen) {
+                    std::wstring title;
+                    {
+                        std::lock_guard lock(g_mediaMutex);
+                        title = g_media.title;
+                    }
+                    OpenPlayer(std::wstring(session.SourceAppUserModelId()),
+                               title);
+                } else if (command) {
                     WaitFor(command == kToggle ? session.TryTogglePlayPauseAsync()
                             : command == kNext ? session.TrySkipNextAsync()
                                                : session.TrySkipPreviousAsync());
                     Sleep(150);
                 }
                 Read(session, now);
+                if (now.on) {
+                    at = Progress(session, now.playing);
+                }
             }
         }
         m_failures = 0;
+        g_songAt = at;
         Publish(now);
     }
 
@@ -730,6 +1109,25 @@ class MediaReader {
             g_media = now;
             g_mediaVersion++;
         }
+    }
+
+    // Apps report the position now and then, so add the time since.
+    static float Progress(
+        wmc::GlobalSystemMediaTransportControlsSession const& session,
+        bool playing) {
+        auto timeline = session.GetTimelineProperties();
+        auto length = timeline.EndTime() - timeline.StartTime();
+        if (length.count() <= 0) {
+            return -1;
+        }
+        auto at = timeline.Position() - timeline.StartTime();
+        auto since = winrt::clock::now() - timeline.LastUpdatedTime();
+        if (playing && since.count() > 0 && since < length) {
+            auto rate = session.GetPlaybackInfo().PlaybackRate();
+            at += wf::TimeSpan(
+                (int64_t)(since.count() * (rate ? rate.Value() : 1.0)));
+        }
+        return std::clamp((float)at.count() / length.count(), 0.0f, 1.0f);
     }
 
     void Read(wmc::GlobalSystemMediaTransportControlsSession const& session,
@@ -844,7 +1242,7 @@ class Pills {
         for (auto name : {L"F", L"SL", L"SR", L"L", L"R", L"Trail", L"TL",
                           L"TR", L"TTrail", L"BL", L"BR", L"BW", L"Press", L"GL",
                           L"GR", L"S0", L"S1", L"S2", L"S3", L"S4", L"S5", L"SW",
-                          L"O", L"DA", L"DB", L"ML", L"MR"}) {
+                          L"O", L"DA", L"DB", L"ML", L"MR", L"MP"}) {
             m_props.InsertScalar(name, 0);
         }
 
@@ -890,8 +1288,7 @@ class Pills {
                     }
                     if (OverStats()) {
                         m_panelOpen ? ClosePanel() : OpenPanel();
-                    } else if (m_desktops > 1 && m_pointerX <= m_right &&
-                               m_pointerX >= m_right - kDotCenter - 10) {
+                    } else if (OverDots()) {
                         GoToDesktop(point.Position().Y);
                     } else if (int button = MediaButtonAt(m_pointerX)) {
                         g_mediaCommand = button;
@@ -903,12 +1300,17 @@ class Pills {
             [this](auto&&, PointerRoutedEventArgs const&) {
                 Guard([&] { SetPressed(false); });
             }));
+        m_wheel = winrt::box_value(PointerEventHandler(
+            [this](auto&&, PointerRoutedEventArgs const& e) {
+                Guard([&] { OnWheel(e); });
+            }));
         // Buttons mark pointer events handled, so ask for handled ones too.
         top.AddHandler(UIElement::PointerMovedEvent(), m_moved, true);
         top.AddHandler(UIElement::PointerExitedEvent(), m_exited, true);
         top.AddHandler(UIElement::PointerPressedEvent(), m_pressed, true);
         top.AddHandler(UIElement::PointerReleasedEvent(), m_released, true);
         top.AddHandler(UIElement::PointerCaptureLostEvent(), m_released, true);
+        top.AddHandler(UIElement::PointerWheelChangedEvent(), m_wheel, true);
 
         // XAML can skip move and exit events when a popup covered the cursor.
         InitTimer(m_leaveTimer, 50, [this] {
@@ -940,6 +1342,7 @@ class Pills {
             if (m_mediaVersion != g_mediaVersion) {
                 ShowMedia();
             }
+            ShowProgress();
             if (m_hovering || (!m_statsVisible && !m_mediaVisible)) {
                 return;
             }
@@ -965,7 +1368,7 @@ class Pills {
         m_layoutToken = frameElement.LayoutUpdated(
             [this](auto&&, auto&&) { Guard([&] { Update(); }); });
 
-        Update();
+        Guard([&] { Update(); });
         return true;
     }
 
@@ -987,6 +1390,7 @@ class Pills {
             top.RemoveHandler(UIElement::PointerPressedEvent(), m_pressed);
             top.RemoveHandler(UIElement::PointerReleasedEvent(), m_released);
             top.RemoveHandler(UIElement::PointerCaptureLostEvent(), m_released);
+            top.RemoveHandler(UIElement::PointerWheelChangedEvent(), m_wheel);
         }
         ElementCompositionPreview::SetElementChildVisual(m_host, nullptr);
         if (m_statsPanel) {
@@ -1027,6 +1431,9 @@ class Pills {
         Guard([&] { ApplyGrayscale(); });
         m_blobBrush.Color(g_settings.hover);
         m_pillBrush.Color(g_settings.pill);
+        if (m_progressBrush) {
+            m_progressBrush.Color(g_settings.accent);
+        }
         m_statsTimer.Interval(
             std::chrono::milliseconds(g_settings.statsInterval));
         Guard([&] {
@@ -1379,8 +1786,46 @@ class Pills {
                      kMediaButtonWidth, 16,
                      i == 0 ? L"\uF8AC" : i == 1 ? L"\uF5B0" : L"\uF8AD");
         }
+        m_progressTrack = Shapes::Rectangle();
+        m_progressTrack.Width(kMediaTextWidth);
+        m_progressTrack.Height(kProgressHeight);
+        m_progressTrack.RadiusX(kProgressHeight / 2);
+        m_progressTrack.RadiusY(kProgressHeight / 2);
+        m_progressTrack.Fill(Media::SolidColorBrush(Gray(0x55)));
+        m_progressTrack.Opacity(0);
+        Controls::Canvas::SetLeft(m_progressTrack, kMediaText);
+        Controls::Canvas::SetTop(m_progressTrack, kProgressTop);
+        panel.Children().Append(m_progressTrack);
+
+        m_progress = AddAccent({kMediaTextWidth, 200},
+                               L"(p.ML + p.MR) / 2 - " +
+                                   std::to_wstring(kMediaWidth / 2 - kMediaText));
+        m_progress.Opacity(0);
+        auto bar = m_compositor.CreateRoundedRectangleGeometry();
+        bar.Offset({0, kProgressTop});
+        bar.CornerRadius({kProgressHeight / 2, kProgressHeight / 2});
+        auto grow = m_compositor.CreateExpressionAnimation(
+            L"Vector2(Clamp(p.MP, 0, 1) * " + std::to_wstring(kMediaTextWidth) +
+            L", " + std::to_wstring(kProgressHeight) + L")");
+        grow.SetReferenceParameter(L"p", m_props);
+        bar.StartAnimation(L"Size", grow);
+        auto shape = m_compositor.CreateSpriteShape(bar);
+        m_progressBrush = m_compositor.CreateColorBrush(g_settings.accent);
+        shape.FillBrush(m_progressBrush);
+        m_progress.Shapes().Append(shape);
+
         parent.Children().Append(panel);
         m_media = panel;
+    }
+
+    void ShowProgress() {
+        float at = g_songAt;
+        if (!m_progress || !m_mediaVisible || at == m_songAt) {
+            return;
+        }
+        m_songAt = at;
+        m_progressTrack.Opacity(at < 0 ? 0 : 1);
+        Spring(L"MP", std::max(at, 0.0f), {.periodMs = 80, .damping = 1});
     }
 
     void ShowMedia() {
@@ -1417,8 +1862,10 @@ class Pills {
 
     int MediaButtonAt(float x) const {
         float at = (x - m_mediaLeft - kMediaButtons) / kMediaButtonWidth;
-        return m_mediaVisible && at >= 0 && at < 3 ? kPrevious + (int)at
-                                                   : kNothing;
+        if (!m_mediaVisible || x < m_mediaLeft || at >= 3) {
+            return kNothing;
+        }
+        return at < 0 ? kOpen : kPrevious + (int)at;
     }
 
     // In the middle of the screen, or as close as the other pills allow
@@ -1448,8 +1895,16 @@ class Pills {
         }
         if (visible != m_mediaVisible) {
             m_mediaVisible = visible;
-            Fade(m_media, visible ? 1 : 0, visible ? 250 : 80,
-                 visible ? 120 : 0);
+            for (auto const& visual :
+                 {ElementCompositionPreview::GetElementVisual(m_media),
+                  m_progress.as<wuc::Visual>()}) {
+                Fade(visual, visible ? 1 : 0, visible ? 250 : 80,
+                     visible ? 120 : 0);
+            }
+        }
+        if (visible) {  // The song itself opens its app
+            m_items.push_back({m_art, m_mediaLeft + 4,
+                               m_mediaLeft + kMediaButtons - 4, true, false});
         }
         for (int i = 0; visible && i < 3; i++) {
             float left = m_mediaLeft + kMediaButtons + i * kMediaButtonWidth;
@@ -1558,12 +2013,19 @@ class Pills {
         }
     }
 
-    // Presses Ctrl+Win+arrow, the only supported way to switch.
+    bool OverDots() const {
+        return m_desktops > 1 && m_pointerX <= m_right &&
+               m_pointerX >= m_right - kDotCenter - 10;
+    }
+
     void GoToDesktop(float y) {
-        int wanted = std::clamp(
-            (int)std::lround((y - m_height / 2) / DotStep() +
-                             (m_desktops - 1) / 2.0f),
-            0, m_desktops - 1);
+        SwitchDesktop((int)std::lround((y - m_height / 2) / DotStep() +
+                                       (m_desktops - 1) / 2.0f));
+    }
+
+    // Presses Ctrl+Win+arrow, the only supported way to switch.
+    void SwitchDesktop(int wanted) {
+        wanted = std::clamp(wanted, 0, m_desktops - 1);
         WORD arrow = wanted > m_desktop ? VK_RIGHT : VK_LEFT;
         std::vector<INPUT> keys;
         auto key = [&](WORD code, DWORD flags) {
@@ -1615,10 +2077,10 @@ class Pills {
     struct Card {
         Controls::Border root{nullptr};
         Controls::TextBlock value{nullptr};
-        std::array<Controls::TextBlock, 4> names{nullptr, nullptr, nullptr,
-                                                 nullptr};
-        std::array<Controls::TextBlock, 4> rows{nullptr, nullptr, nullptr,
-                                                nullptr};
+        std::array<Controls::TextBlock, 5> names{nullptr, nullptr, nullptr,
+                                                 nullptr, nullptr};
+        std::array<Controls::TextBlock, 5> rows{nullptr, nullptr, nullptr,
+                                                nullptr, nullptr};
         Shapes::Ellipse pin{nullptr};
         winrt::event_token tapped;
         Shapes::Path line{nullptr}, area{nullptr};
@@ -1814,12 +2276,16 @@ class Pills {
     }
 
     void Fade(UIElement const& element, float to, int ms, int delayMs = 0) {
+        Fade(ElementCompositionPreview::GetElementVisual(element), to, ms,
+             delayMs);
+    }
+
+    void Fade(wuc::Visual const& visual, float to, int ms, int delayMs = 0) {
         auto fade = m_compositor.CreateScalarKeyFrameAnimation();
         fade.InsertKeyFrame(1, to);
         fade.Duration(std::chrono::milliseconds(ms));
         fade.DelayTime(std::chrono::milliseconds(delayMs));
-        ElementCompositionPreview::GetElementVisual(element).StartAnimation(
-            L"Opacity", fade);
+        visual.StartAnimation(L"Opacity", fade);
     }
 
     void OpenPanel() {
@@ -2004,6 +2470,10 @@ class Pills {
         return Format(L"%.0f%%", value);
     }
 
+    static std::wstring Known(PCWSTR format, float value) {
+        return value < 0 ? L"\u2013" : Format(format, value);
+    }
+
     static std::wstring Size(float gb) {
         return gb >= 1 ? Format(L"%.1f gb", gb)
                        : Format(L"%.0f mb", gb * 1024);
@@ -2033,23 +2503,24 @@ class Pills {
               Format(L"%.2f ghz", s.fastestGhz.load()),
               Format(L"%.0f", s.processes.load()),
               Format(L"%ud %uh %um", minutes / 1440, minutes / 60 % 24,
-                     minutes % 60)});
+                     minutes % 60),
+              Known(L"%.0f\u00B0", s.cpuTemp)});
         fill(kGpu, gpu ? Percent(s.gpu) : L"no data",
-             {Format(L"%.2f ghz", s.gpuGhz.load()),
-              Format(L"%.0f\u00B0", s.gpuTemp.load()),
-              Format(L"%.0f w", s.gpuWatts.load()), Percent(s.gpuFan)});
+             {Known(L"%.2f ghz", s.gpuGhz), Known(L"%.0f\u00B0", s.gpuTemp),
+              Known(L"%.0f w", s.gpuWatts), Known(L"%.0f%%", s.gpuFan)});
         fill(kRam, Percent(Share(s.ram, s.ramTotal)),
              {Of(s.ram, s.ramTotal, L"%.1f/%.0f gb"),
               Of(s.commit, s.commitTotal, L"%.1f/%.0f gb")});
         fill(kVram, gpu ? Percent(Share(s.vram, s.vramTotal)) : L"no data",
              {Of(s.vram, s.vramTotal, L"%.1f/%.0f gb"),
-              Format(L"%.2f ghz", s.vramGhz.load())});
+              Known(L"%.2f ghz", s.vramGhz)});
         fill(kNet, Rate(s.netDown),
              {Rate(s.netUp), Size(s.received / 1073741824.0f),
               Rate(m_peakDown), Rate(m_peakUp)});
         fill(kDisk, Percent(Share(s.disk, s.diskTotal)),
              {Of(s.disk, s.diskTotal, L"%.0f/%.0f gb"), Percent(s.diskActive),
-              Rate(s.diskRead), Rate(s.diskWrite)});
+              Rate(s.diskRead), Rate(s.diskWrite),
+              Known(L"%.0f\u00B0", s.diskTemp)});
         {
             std::lock_guard lock(g_topMutex);
             for (size_t i : {(size_t)kTopCpu, (size_t)kTopRam}) {
@@ -2095,13 +2566,19 @@ class Pills {
             switch (i) {
                 case kCpu:
                     level = s.cpu;
-                    detail = Format(L"%.2f ghz", s.cpuGhz.load());
+                    detail = s.cpuTemp < 0
+                                 ? Format(L"%.2f ghz", s.cpuGhz.load())
+                                 : Format(L"%.2f ghz %.0f\u00B0",
+                                          s.cpuGhz.load(), s.cpuTemp.load());
                     break;
                 case kGpu:
                     if (gpu) {
                         level = s.gpu;
-                        detail = Format(L"%.2f ghz %.0f\u00B0",
-                                        s.gpuGhz.load(), s.gpuTemp.load());
+                        detail = s.gpuGhz < 0
+                                     ? Size(s.vram)
+                                     : Format(L"%.2f ghz %.0f\u00B0",
+                                              s.gpuGhz.load(),
+                                              s.gpuTemp.load());
                     }
                     break;
                 case kRam:
@@ -2820,6 +3297,7 @@ class Pills {
             m_leaveTimer.Start();
         }
         PointTo(e.GetCurrentPoint(m_host).Position().X);
+        LearnWindow();
     }
 
     void PointTo(float x) {
@@ -2828,24 +3306,87 @@ class Pills {
         UpdateBlob();
     }
 
-    // Tooltips can cover the bar, so compare rectangles instead of asking which
-    // window is under the cursor. Returns how far along the bar it is, 0 to 1.
-    static std::optional<float> CursorOnTaskbar() {
-        POINT point;
-        if (!GetCursorPos(&point)) {
-            return std::nullopt;
-        }
+    static HWND TaskbarAt(POINT point) {
         for (auto className : {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"}) {
             HWND hWnd = nullptr;
             while ((hWnd = FindWindowEx(nullptr, hWnd, className, nullptr))) {
                 RECT rect;
                 if (GetWindowRect(hWnd, &rect) && PtInRect(&rect, point)) {
-                    return (float)(point.x - rect.left) /
-                           (rect.right - rect.left);
+                    return hWnd;
                 }
             }
         }
-        return std::nullopt;
+        return nullptr;
+    }
+
+    static float AlongBar(HWND hWnd, POINT point) {
+        RECT rect{};
+        GetWindowRect(hWnd, &rect);
+        return (float)(point.x - rect.left) /
+               std::max(rect.right - rect.left, 1L);
+    }
+
+    // XAML does not say which taskbar window it is in, but a pointer event is
+    // under the cursor. A fast cursor can already be on another monitor's bar,
+    // so check that the positions agree.
+    void LearnWindow() {
+        POINT point;
+        if (IsWindow(m_window) || m_width <= 0 || !GetCursorPos(&point)) {
+            return;
+        }
+        HWND hWnd = TaskbarAt(point);
+        if (hWnd &&
+            std::abs(AlongBar(hWnd, point) - m_pointerX / m_width) < 0.02f) {
+            m_window = hWnd;
+        }
+    }
+
+    // Tooltips can cover the bar, so compare rectangles instead of asking which
+    // window is under the cursor. Returns how far along this bar it is, 0 to 1.
+    std::optional<float> CursorOnTaskbar() {
+        POINT point;
+        HWND hWnd = GetCursorPos(&point) ? TaskbarAt(point) : nullptr;
+        if (!hWnd) {
+            return std::nullopt;
+        }
+        if (!IsWindow(m_window) &&
+            !FindWindow(L"Shell_SecondaryTrayWnd", nullptr)) {
+            m_window = hWnd;  // The only taskbar
+        }
+        return hWnd == m_window ? std::optional(AlongBar(hWnd, point))
+                                : std::nullopt;
+    }
+
+    // Desktops over the dots, volume over the song and the stats
+    void OnWheel(PointerRoutedEventArgs const& e) {
+        OnMoved(e);
+        bool dots = OverDots();
+        if (!dots && !OverStats() && !MediaButtonAt(m_pointerX)) {
+            m_wheelDelta = 0;
+            return;
+        }
+        // Touchpads send many small steps
+        m_wheelDelta +=
+            e.GetCurrentPoint(m_host).Properties().MouseWheelDelta();
+        int steps = m_wheelDelta / WHEEL_DELTA;
+        m_wheelDelta %= WHEEL_DELTA;
+        if (!steps) {
+            return;
+        }
+        if (dots) {
+            SwitchDesktop(m_desktop - steps);
+            return;
+        }
+        std::vector<INPUT> keys;
+        for (int i = std::abs(steps); i > 0; i--) {
+            for (DWORD flags : {0, KEYEVENTF_KEYUP}) {
+                INPUT input{.type = INPUT_KEYBOARD};
+                input.ki.wVk = steps > 0 ? VK_VOLUME_UP : VK_VOLUME_DOWN;
+                input.ki.dwFlags = flags | KEYEVENTF_EXTENDEDKEY;
+                keys.push_back(input);
+            }
+        }
+        SendInput((UINT)keys.size(), keys.data(), sizeof(INPUT));
     }
 
     void OnExited() {
@@ -2874,7 +3415,9 @@ class Pills {
     wuc::SpriteVisual m_gooVisual{nullptr}, m_fillVisual{nullptr};
     wuc::CompositionColorBrush m_pillBrush{nullptr};
     wuc::CompositionColorBrush m_blobBrush{nullptr};
-    wf::IInspectable m_moved, m_exited, m_pressed, m_released;
+    wf::IInspectable m_moved, m_exited, m_pressed, m_released, m_wheel;
+    HWND m_window = nullptr;
+    int m_wheelDelta = 0;
     winrt::event_token m_layoutToken;
     DispatcherTimer m_leaveTimer, m_homeTimer, m_flightTimer, m_launchTimer;
     DispatcherTimer m_statsTimer;
@@ -2886,6 +3429,10 @@ class Pills {
     wuc::SpriteVisual m_grayLayer{nullptr};
     Controls::Canvas m_media{nullptr};
     Shapes::Ellipse m_art{nullptr};
+    Shapes::Rectangle m_progressTrack{nullptr};
+    wuc::ShapeVisual m_progress{nullptr};
+    wuc::CompositionColorBrush m_progressBrush{nullptr};
+    float m_songAt = -1;
     Controls::TextBlock m_mediaTitle{nullptr}, m_mediaArtist{nullptr};
     std::array<Controls::TextBlock, 3> m_mediaButtons{nullptr, nullptr,
                                                       nullptr};
@@ -2959,13 +3506,35 @@ bool IsAttached(FrameworkElement const& element) {
         g_pills, [&](auto const& p) { return p->frame.get() == element; });
 }
 
+// Timers and handlers point back at their Pills, so never drop one without this.
+void DetachSafely(Pills& pills) {
+    try {
+        pills.Detach();
+    } catch (winrt::hresult_error const& e) {
+        Wh_Log(L"Detach error %08X", (unsigned)e.code());
+    }
+}
+
 void AttachToFrame(FrameworkElement const& element) {
-    std::erase_if(g_pills, [](auto const& p) { return !p->frame.get(); });
+    std::erase_if(g_pills, [](auto const& p) {
+        if (p->frame.get()) {
+            return false;
+        }
+        DetachSafely(*p);
+        return true;
+    });
     if (IsAttached(element)) {
         return;
     }
     auto pills = std::make_unique<Pills>();
-    if (pills->Attach(element)) {
+    bool attached;
+    try {
+        attached = pills->Attach(element);
+    } catch (...) {
+        DetachSafely(*pills);
+        throw;
+    }
+    if (attached) {
         g_pills.push_back(std::move(pills));
         if (!g_foregroundHook) {
             // Out of context, so it is delivered on this UI thread.
@@ -2973,6 +3542,7 @@ void AttachToFrame(FrameworkElement const& element) {
                 EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
                 OnForegroundChanged, 0, 0, WINEVENT_OUTOFCONTEXT);
         }
+        g_attached = true;
         Wh_Log(L"Attached");
     }
 }
@@ -3378,11 +3948,7 @@ void Wh_ModBeforeUninit() {
             UnhookWinEvent(g_foregroundHook);
         }
         for (auto const& p : g_pills) {
-            try {
-                p->Detach();
-            } catch (winrt::hresult_error const& e) {
-                Wh_Log(L"Detach error %08X", (unsigned)e.code());
-            }
+            DetachSafely(*p);
         }
         g_pills.clear();
         try {

@@ -35,12 +35,16 @@ function Confirm-Step($question, $given) {
 }
 $colors = [ordered]@{ white = '#FFFFFF'; red = '#FF5A5A'; orange = '#FF9A3C'; yellow = '#FFD84D'; green = '#5BE38A'; blue = '#5AA9FF'; purple = '#B48CFF'; pink = '#FF7AC6' }
 function Read-Accent($text) {
+    # Running the installer again keeps the color unless another one is picked
+    $now = if (Test-Path "$mods\$pills\Settings") { (Get-Item -LiteralPath "$mods\$pills\Settings").GetValue('accentColor') }
+    if ("$now" -notmatch '^#[0-9a-f]{6}$') { $now = '#FFFFFF' }
+    $name = $colors.Keys | Where-Object { $colors[$_] -eq $now }
     if (-not $text -and -not $Quiet) {
-        $text = Read-Host "Accent color: $($colors.Keys -join ', ') or a code like #5AA9FF [white]"
+        $text = Read-Host "Accent color: $($colors.Keys -join ', ') or a code like #5AA9FF [$(if ($name) { $name } else { $now })]"
     }
     while ($true) {
         $text = "$text".Trim()
-        if (-not $text) { return '#FFFFFF' }
+        if (-not $text) { return $now }
         if ($colors.Contains($text)) { return $colors[$text] }
         if ($text -match '^#?([0-9a-f]{6})$') { return "#$($Matches[1].ToUpper())" }
         if ($Quiet) { throw "Unknown color: $text" }
@@ -63,6 +67,15 @@ function Save-Original($id) {
     } else { $null = New-Item -ItemType File "$file.new" }
 }
 
+# Deletes a mod's unused DLLs. Keeps the one a backup points at, and any that are still loaded.
+function Remove-OldDll($id, $keep) {
+    $backup = "$state\$($id -replace '@', '_').reg"
+    $text = if (Test-Path $backup) { Get-Content $backup -Raw } else { '' }
+    Get-ChildItem "$data\Engine\Mods\64" -Filter "${id}_*.dll" |
+        Where-Object { $_.Name -ne $keep -and -not $text.Contains($_.Name) } |
+        Remove-Item -ErrorAction SilentlyContinue
+}
+
 function Register-Mod($id, $version, $dll, $source, $include, $settings) {
     # A new name per install, because Explorer keeps the loaded DLL locked
     $name = "${id}_${version}_$(Get-Random -Minimum 100000 -Maximum 999999).dll"
@@ -80,6 +93,7 @@ function Register-Mod($id, $version, $dll, $source, $include, $settings) {
     Set-Value $key SettingsChangeTime (Get-Stamp)
     Set-Value $key Disabled 0
     Set-Value $key LibraryFileName $name
+    Remove-OldDll $id $name
 }
 
 function Install-Official($id, $settings) {
@@ -126,6 +140,9 @@ function Remove-All {
             reg.exe import "$file.reg" 2>$null
             if ($LASTEXITCODE) { throw "Could not restore $id; its backup is $file.reg" }
             Set-Value "$mods\$id" SettingsChangeTime (Get-Stamp)
+        } else {
+            Remove-OldDll $id ''
+            Remove-Item "$data\ModsSource\$id.wh.cpp" -ErrorAction SilentlyContinue
         }
         Remove-Item "$file.reg", "$file.new" -ErrorAction SilentlyContinue
         Write-Host "Removed $id"
