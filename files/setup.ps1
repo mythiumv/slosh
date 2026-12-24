@@ -18,6 +18,9 @@ $official = @(
     @{ id = 'taskbar-icon-size'; version = '1.3.11'
        dll = '08465fdba44f98d4ddaaa6fc02ccbb61a4d6ac29540df051cfbb86b4081dd51a'
        source = '0ef2201c39ec4e396503509b218768abf25d98f09cafa013d32e865a934bdb1f' }
+    @{ id = 'windows-11-notification-center-styler'; version = '1.8'
+       dll = '8928276296f1ab2cf55c8afffccfc9c663519f21814ea80f32c4f0e6cde4239b'
+       source = 'bde7d763e1d2e2f0be98c6ca6d85d65796975d6005405c5bdb388f565075d1ac' }
     @{ id = 'icon-resource-redirect'; version = '1.3'
        dll = '16c7aaa14837f0248cd86cb31b7313a7f7618737e7db3f464fe77dc450ba58e9'
        source = 'a4311649382bc49d7435b673c10acb1c44c685e37e2048bd7c68c0f844c05bd5' }
@@ -35,12 +38,16 @@ function Confirm-Step($question, $given) {
 }
 $colors = [ordered]@{ white = '#FFFFFF'; red = '#FF5A5A'; orange = '#FF9A3C'; yellow = '#FFD84D'; green = '#5BE38A'; blue = '#5AA9FF'; purple = '#B48CFF'; pink = '#FF7AC6' }
 function Read-Accent($text) {
+    # Running the installer again keeps the color unless another one is picked
+    $now = if (Test-Path "$mods\$pills\Settings") { (Get-Item -LiteralPath "$mods\$pills\Settings").GetValue('accentColor') }
+    if ("$now" -notmatch '^#[0-9a-f]{6}$') { $now = '#FFFFFF' }
+    $name = $colors.Keys | Where-Object { $colors[$_] -eq $now }
     if (-not $text -and -not $Quiet) {
-        $text = Read-Host "Accent color: $($colors.Keys -join ', ') or a code like #5AA9FF [white]"
+        $text = Read-Host "Accent color: $($colors.Keys -join ', ') or a code like #5AA9FF [$(if ($name) { $name } else { $now })]"
     }
     while ($true) {
         $text = "$text".Trim()
-        if (-not $text) { return '#FFFFFF' }
+        if (-not $text) { return $now }
         if ($colors.Contains($text)) { return $colors[$text] }
         if ($text -match '^#?([0-9a-f]{6})$') { return "#$($Matches[1].ToUpper())" }
         if ($Quiet) { throw "Unknown color: $text" }
@@ -63,6 +70,15 @@ function Save-Original($id) {
     } else { $null = New-Item -ItemType File "$file.new" }
 }
 
+# Deletes a mod's unused DLLs. Keeps the one a backup points at, and any that are still loaded.
+function Remove-OldDll($id, $keep) {
+    $backup = "$state\$($id -replace '@', '_').reg"
+    $text = if (Test-Path $backup) { Get-Content $backup -Raw } else { '' }
+    Get-ChildItem "$data\Engine\Mods\64" -Filter "${id}_*.dll" |
+        Where-Object { $_.Name -ne $keep -and -not $text.Contains($_.Name) } |
+        Remove-Item -ErrorAction SilentlyContinue
+}
+
 function Register-Mod($id, $version, $dll, $source, $include, $settings) {
     # A new name per install, because Explorer keeps the loaded DLL locked
     $name = "${id}_${version}_$(Get-Random -Minimum 100000 -Maximum 999999).dll"
@@ -80,9 +96,10 @@ function Register-Mod($id, $version, $dll, $source, $include, $settings) {
     Set-Value $key SettingsChangeTime (Get-Stamp)
     Set-Value $key Disabled 0
     Set-Value $key LibraryFileName $name
+    Remove-OldDll $id $name
 }
 
-function Install-Official($id, $settings) {
+function Install-Official($id, $settings, $include = 'explorer.exe') {
     Save-Original $id
     if (Test-Path "$mods\$id") {
         Set-Value "$mods\$id" Disabled 0
@@ -93,7 +110,7 @@ function Install-Official($id, $settings) {
     $temp = New-Item -ItemType Directory -Force "$env:TEMP\LiquidTaskbar"
     Get-Checked "${url}_64.dll" $mod.dll "$temp\$id.dll"
     Get-Checked "$url.wh.cpp" $mod.source "$temp\$id.wh.cpp"
-    Register-Mod $id $mod.version "$temp\$id.dll" "$temp\$id.wh.cpp" 'explorer.exe' $settings
+    Register-Mod $id $mod.version "$temp\$id.dll" "$temp\$id.wh.cpp" $include $settings
 }
 
 function Install-Windhawk {
@@ -126,6 +143,9 @@ function Remove-All {
             reg.exe import "$file.reg" 2>$null
             if ($LASTEXITCODE) { throw "Could not restore $id; its backup is $file.reg" }
             Set-Value "$mods\$id" SettingsChangeTime (Get-Stamp)
+        } else {
+            Remove-OldDll $id ''
+            Remove-Item "$data\ModsSource\$id.wh.cpp" -ErrorAction SilentlyContinue
         }
         Remove-Item "$file.reg", "$file.new" -ErrorAction SilentlyContinue
         Write-Host "Removed $id"
@@ -155,6 +175,7 @@ try {
     Write-Host 'Installing the taskbar...'
     Install-Official 'windows-11-taskbar-styler' @{ theme = '' }
     Install-Official 'taskbar-icon-size' @{ TaskbarHeight = 52; IconSize = 28; TaskbarButtonWidth = 44; IconSizeSmall = 16; TaskbarButtonWidthSmall = 32 }
+    Install-Official 'windows-11-notification-center-styler' @{ theme = '' } 'ShellExperienceHost.exe|ShellHost.exe'
     & "$PSScriptRoot\styles.ps1" -Accent $Accent
     Save-Original $pills
     $version = (Select-String "$PSScriptRoot\liquid-taskbar-pills.wh.cpp" -Pattern '@version\s+(\S+)').Matches[0].Groups[1].Value
